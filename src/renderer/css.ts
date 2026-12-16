@@ -73,7 +73,9 @@ class CSSRenderer {
   private lastUpdateVpos = -1;
   private playbackSpeed = 1;
   private frameHandoffPending = false;
+  private frameReturnPending = false;
   private readonly scrollEndPositions = new WeakMap<HTMLDivElement, number>();
+  private readonly scrollAnimationNames = new WeakMap<HTMLDivElement, string>();
   private readonly frameDrivenElements = new Map<
     HTMLDivElement,
     { endX: number; lastX: number }
@@ -200,6 +202,28 @@ class CSSRenderer {
             Math.min(0, this.viewportOffsetX) - comment.comment.width,
           lastX: Number.NaN,
         });
+      }
+      this.frameReturnPending = this.frameDrivenElements.size > 0;
+    } else if (this.frameReturnPending) {
+      this.frameReturnPending = false;
+      for (const element of Array.from(this.frameDrivenElements.keys())) {
+        this.frameDrivenElements.delete(element);
+        const comment = (element as CommentElement).__dmComment;
+        if (comment?.loc !== "naka") continue;
+        const index = comment.index;
+        const isReverse = this.activeElementReverse.get(index) ?? false;
+        if (this.activeElements.get(index) !== element) {
+          this.recycleElement(element);
+          continue;
+        }
+        if (!this.setupScrollAnimation(element, comment, vpos, isReverse)) {
+          this.recycleElement(element);
+          this.activeElements.delete(index);
+          this.activeSeenGeneration.delete(index);
+          this.activeElementReverse.delete(index);
+        } else {
+          this.activeElementReverse.set(index, isReverse);
+        }
       }
     }
 
@@ -509,7 +533,7 @@ class CSSRenderer {
   needsContinuousDraw(): boolean {
     return (
       this.frameHandoffPending ||
-      this.playbackSpeed !== 1 ||
+      this.frameReturnPending ||
       this.frameDrivenElements.size > 0
     );
   }
@@ -580,11 +604,6 @@ class CSSRenderer {
     }
 
     this.scrollEndPositions.set(element, toXPx);
-    if (this.playbackSpeed !== 1 || this.frameDrivenElements.has(element)) {
-      element.style.animation = "none";
-      this.frameDrivenElements.set(element, { endX: toXPx, lastX: Number.NaN });
-      return this.updateFrameScroll(element, comment, vpos, isReverse);
-    }
 
     let fromXPx: number;
     let endXPx: number;
@@ -597,6 +616,7 @@ class CSSRenderer {
     }
 
     this.retireElementAnimations(element);
+    element.style.transform = "";
 
     // CSS @keyframes 経由: JS の Animation オブジェクトを作らず CSS エンジンに任せる
     element.style.setProperty("--dm-from", String(fromXPx));
@@ -604,9 +624,10 @@ class CSSRenderer {
     // Alternating equivalent names restarts CSS animation at style resolution,
     // without an offsetWidth read/layout flush for every comment.
     const name =
-      element.style.animationName === "dm-scroll"
+      this.scrollAnimationNames.get(element) === "dm-scroll"
         ? "dm-scroll-alt"
         : "dm-scroll";
+    this.scrollAnimationNames.set(element, name);
     element.style.animation = `${name} ${remainingSec}s linear forwards`;
     return true;
   }
@@ -944,6 +965,7 @@ class CSSRenderer {
     this.activeElementReverse.clear();
     this.lastUpdateVpos = -1;
     this.frameHandoffPending = false;
+    this.frameReturnPending = false;
   }
 
   getVisibleCommentIndices(): number[] {

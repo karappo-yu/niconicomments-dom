@@ -452,49 +452,97 @@ describe("CSSRenderer style alignment with Canvas", () => {
     }
   });
 
-  test("speed changes hand off on draw and keep frame motion until exit without more animation reads", () => {
+  test("speed changes bridge through one frame-driven draw then return to CSS at the new speed", () => {
     const { renderer, comment, element } = scrollingFixture();
     const first = animationFixture(element);
     const updatePlaybackRate = vi.fn();
     Object.assign(first.animation, { updatePlaybackRate });
     element.animations = [first.animation];
     const originalStyle = element.style.animation;
+    const originalDuration = parseFloat(
+      /\s([\d.]+)s\s/.exec(originalStyle)?.[1] ?? "0",
+    );
+    const frames = (
+      renderer as unknown as {
+        frameDrivenElements: Map<HTMLDivElement, { lastX: number }>;
+      }
+    ).frameDrivenElements;
     try {
       renderer.setPlaybackSpeed(2);
       expect(element.style.animation).toBe(originalStyle);
       expect(first.cancel).not.toHaveBeenCalled();
       expect(first.detach).not.toHaveBeenCalled();
       expect(element.animationReads).toBe(0);
+      expect(renderer.needsContinuousDraw()).toBe(true);
       renderer.updateComments([comment], 100, activeState);
       expect(updatePlaybackRate).not.toHaveBeenCalled();
       expect(first.cancel).toHaveBeenCalledOnce();
       expect(first.detach).toHaveBeenCalledExactlyOnceWith(null);
       expect(element.style.animation).toBe("none");
       expect(element.style.transform).toContain("translateX");
-      renderer.setPlaybackSpeed(1);
-      renderer.updateComments([comment], 101, activeState);
+      expect(frames.has(element as unknown as HTMLDivElement)).toBe(true);
       expect(renderer.needsContinuousDraw()).toBe(true);
-      expect(element.style.animation).toBe("none");
-      renderer.updateComments([], 102, activeState);
-      expect(renderer.getVisibleCommentIndices()).toEqual(
-        [0],
-        "off-timeline frame nodes remain until their geometric exit",
-      );
-      expect(element.animationReads).toBe(1);
-      renderer.updateComments([], 100_000, activeState);
-      expect(renderer.getVisibleCommentIndices()).toEqual([]);
-      expect(renderer.needsContinuousDraw()).toBe(false);
-      expect(element.style.transform).toBe("");
-      renderer.updateComments([comment], 100, activeState);
-      expect(element.parentElement).not.toBeNull();
+      renderer.updateComments([comment], 100.5, activeState);
+      expect(frames.size).toBe(0);
       expect(element.style.animation).not.toBe("none");
       expect(element.style.transform).toBe("");
       expect(renderer.needsContinuousDraw()).toBe(false);
-      renderer.clear();
+      const fastDuration = parseFloat(
+        /\s([\d.]+)s\s/.exec(element.style.animation)?.[1] ?? "0",
+      );
+      expect(fastDuration).toBeGreaterThan(originalDuration * 0.45);
+      expect(fastDuration).toBeLessThan(originalDuration * 0.55);
+      renderer.updateComments([comment], 101, activeState);
       expect(element.animationReads).toBe(
         1,
-        "neither frame draws nor pooling create more wrappers",
+        "steady CSS at the new speed creates no more animation wrappers",
       );
+      renderer.setPlaybackSpeed(1);
+      renderer.updateComments([comment], 101.5, activeState);
+      expect(element.style.animation).toBe("none");
+      expect(element.style.transform).toContain("translateX");
+      expect(renderer.needsContinuousDraw()).toBe(true);
+      renderer.updateComments([comment], 102, activeState);
+      expect(element.style.animation).not.toBe("none");
+      expect(element.style.transform).toBe("");
+      expect(renderer.needsContinuousDraw()).toBe(false);
+      expect(element.animationReads).toBe(2);
+      renderer.clear();
+    } finally {
+      renderer.destroy();
+    }
+  });
+
+  test("new comments born at non-1x use CSS animations directly", () => {
+    const renderer = new CSSRenderer(
+      canvas as unknown as HTMLCanvasElement,
+      defaultConfig,
+      { ...defaultOptions, mode: "css" },
+    );
+    const comment = createHtml5Comment({ loc: "naka" });
+    const frames = (
+      renderer as unknown as {
+        frameDrivenElements: Map<HTMLDivElement, unknown>;
+      }
+    ).frameDrivenElements;
+    try {
+      renderer.setPlaybackSpeed(2);
+      renderer.updateComments([comment], 100, activeState);
+      const container = host.children.find(
+        (node) =>
+          node instanceof FakeElement &&
+          node.attributes.has("data-dm-css-container"),
+      ) as FakeElement;
+      const element = container.children[0] as FakeElement;
+      expect(frames.size).toBe(0);
+      expect(element.style.animation).not.toBe("none");
+      expect(element.style.animation).toContain("linear forwards");
+      expect(element.style.transform).toBe("");
+      expect(renderer.needsContinuousDraw()).toBe(false);
+      renderer.updateComments([comment], 100.5, activeState);
+      expect(element.animationReads).toBe(0);
+      expect(element.style.transform).toBe("");
+      expect(renderer.needsContinuousDraw()).toBe(false);
     } finally {
       renderer.destroy();
     }

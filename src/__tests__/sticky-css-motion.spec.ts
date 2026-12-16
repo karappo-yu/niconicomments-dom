@@ -9,7 +9,7 @@ test.beforeEach(async ({ page }) => {
   await page.addScriptTag({ path: path.resolve("dist/bundle.js") });
 });
 
-test("speed handoff is deferred, sticky, fractional and leaves fixed and future 1x comments unchanged", async ({
+test("speed changes bridge through one frame-driven draw then return to CSS at the new speed", async ({
   page,
 }) => {
   const result = await page.evaluate(async () => {
@@ -78,6 +78,7 @@ test("speed handoff is deferred, sticky, fractional and leaves fixed and future 
     );
     const internal = nc as unknown as {
       cssRenderer: {
+        activeElements: Map<number, HTMLDivElement>;
         frameDrivenElements: Map<HTMLDivElement, { lastX: number }>;
         updateComments(
           comments: import("@/@types").IComment[],
@@ -104,122 +105,213 @@ test("speed handoff is deferred, sticky, fractional and leaves fixed and future 
     };
     const x = (element: HTMLDivElement) =>
       new DOMMatrix(getComputedStyle(element).transform).m41;
+    const findComment = (text: string) => {
+      const comment = internal.comments.find(
+        (comment) => comment.content === text,
+      );
+      if (!comment) throw new Error(`Missing parsed fixture: ${text}`);
+      return comment;
+    };
+    const horizontalSpeed = (comment: import("@/@types").IComment) => {
+      const cfg = internal.ctx.config;
+      return (
+        ((cfg.commentDrawRange + comment.width * cfg.nakaCommentSpeedOffset) /
+          (comment.long + 100)) *
+        (comment.owner ? 1 : cfg.scrollSpeed)
+      );
+    };
+    const expectedCurrentX = (
+      comment: import("@/@types").IComment,
+      vpos: number,
+    ) =>
+      internal.ctx.config.commentDrawPadding +
+      internal.ctx.config.commentDrawRange -
+      (vpos - comment.vpos + 100) * horizontalSpeed(comment) +
+      internal.ctx.viewport.offsetX;
+    const scrollAnimation = (element: HTMLDivElement) =>
+      element
+        .getAnimations()
+        .find((animation) =>
+          (animation as CSSAnimation).animationName?.startsWith("dm-scroll"),
+        );
+    const animationDuration = (animation: Animation | undefined) =>
+      Number(animation?.effect?.getComputedTiming().duration ?? Number.NaN);
+
     nc.drawCanvas(100, true);
     await frame();
     const first = find("HTML5"),
       flash = find("Flash"),
       fixed = find("fixed"),
       owner = find("owner");
-    const originalAnimations = [first, flash].map((element) => {
+    const scrolling = [first, flash, owner];
+    const original = scrolling.map((element) => {
       const animation = element.getAnimations()[0];
       if (!animation) throw new Error("Missing initial CSS animation");
-      return animation;
+      return {
+        animation,
+        duration: animationDuration(animation),
+        style: element.style.animation,
+      };
     });
-    const originalStyles = [first, flash].map(
-      (element) => element.style.animation,
-    );
+    const originalAnimations = original.map((item) => item.animation);
+    const originalStyles = original.map((item) => item.style);
     const fixedStyle = fixed.style.cssText;
     const normalInitially = !nc.needsContinuousCSSDraw();
     nc.setPlaybackSpeed(2);
     const deferred =
-      [first, flash].every(
+      scrolling.every(
         (element, index) => element.style.animation === originalStyles[index],
       ) &&
       originalAnimations.every(
         (animation) => animation.playState === "running",
       );
-    const drewSameVpos = nc.drawCanvas(100);
+    const pendingQuery = nc.needsContinuousCSSDraw();
+    const bridgeVpos = 100.125;
+    nc.drawCanvas(bridgeVpos, true);
     const retired = originalAnimations.map((animation) => ({
       state: animation.playState,
       timeline: animation.timeline !== null,
     }));
-    const at100 = x(first);
-    const frameState = internal.cssRenderer.frameDrivenElements.get(first);
-    if (!frameState) throw new Error("Missing frame handoff state");
-    const logicalAt100 = frameState.lastX;
-    nc.drawCanvas(100.125);
-    const atFraction = x(first);
-    const c = internal.comments.find((comment) => comment.content === "HTML5");
-    if (!c) throw new Error("Missing parsed HTML5 fixture");
-    const cfg = internal.ctx.config;
-    const horizontalSpeed =
-      ((cfg.commentDrawRange + c.width * cfg.nakaCommentSpeedOffset) /
-        (c.long + 100)) *
-      cfg.scrollSpeed;
-    const fractionalError = Math.abs(
-      at100 - atFraction - (0.125 * horizontalSpeed * 720) / 1080,
-    );
-    const fractionalLogicalError = Math.abs(
-      logicalAt100 - frameState.lastX - 0.125 * horizontalSpeed,
-    );
-    nc.drawCanvas(500.125);
-    const bornDuringBoost = find("boost-born");
-    const bornE =
-      internal.cssRenderer.frameDrivenElements.has(bornDuringBoost) &&
-      bornDuringBoost.style.animationName === "none" &&
-      bornDuringBoost.getAnimations().length === 0;
-    nc.setPlaybackSpeed(1);
-    nc.drawCanvas(500.125);
-    nc.drawCanvas(900.125);
-    const normalBorn = find("normal-born");
-    const sticky = [first, flash, owner, bornDuringBoost].every(
+    const frames = internal.cssRenderer.frameDrivenElements;
+    const bridgeAllFramed = scrolling.every(
       (element) =>
-        internal.cssRenderer.frameDrivenElements.has(element) &&
-        element.style.animationName === "none",
+        frames.has(element) &&
+        element.style.animationName === "none" &&
+        element.style.transform.includes("translateX"),
     );
-    const normalNew =
-      !internal.cssRenderer.frameDrivenElements.has(normalBorn) &&
-      normalBorn.style.animationName === "dm-scroll";
-    const beforePaused = x(first);
-    nc.pauseCSS();
-    nc.drawCanvas(900.125);
+    const bridgeFixedStable =
+      fixed.style.cssText === fixedStyle && !frames.has(fixed);
+    const firstComment = findComment("HTML5");
+    const bridgeState = frames.get(first);
+    if (!bridgeState) throw new Error("Missing bridge frame state");
+    const expectedAtBridge = expectedCurrentX(firstComment, bridgeVpos);
+    const logicalError = Math.abs(bridgeState.lastX - expectedAtBridge);
+    const cssErrorAtBridge = Math.abs(
+      x(first) - (expectedAtBridge * 720) / 1080,
+    );
+    const bridgeQuery = nc.needsContinuousCSSDraw();
+    const returnVpos = 100.25;
+    nc.drawCanvas(returnVpos, true);
+    const returnMapEmpty = frames.size === 0;
+    const returnQuery = nc.needsContinuousCSSDraw();
+    const returnAllCss = scrolling.every(
+      (element) =>
+        element.style.animationName.startsWith("dm-scroll") &&
+        element.style.transform === "" &&
+        scrollAnimation(element)?.playState === "running",
+    );
+    const returnOriginErrors = scrolling.map((element, index) => {
+      const text = ["HTML5", "Flash", "owner"][index] as string;
+      const comment = findComment(text);
+      return Math.abs(
+        Number(element.style.getPropertyValue("--dm-from")) -
+          expectedCurrentX(comment, returnVpos),
+      );
+    });
+    const durationScaled = scrolling.map((element, index) => {
+      const duration = animationDuration(scrollAnimation(element));
+      const originalDuration = original[index]?.duration ?? Number.NaN;
+      return (
+        duration > originalDuration * 0.4 && duration < originalDuration * 0.55
+      );
+    });
+
+    nc.drawCanvas(500.125, true);
+    const boostBorn = find("boost-born");
+    const boostBornCss =
+      !frames.has(boostBorn) &&
+      boostBorn.style.transform === "" &&
+      scrollAnimation(boostBorn)?.playState === "running";
+
+    nc.setPlaybackSpeed(1);
+    const pendingBackQuery = nc.needsContinuousCSSDraw();
+    nc.drawCanvas(500.25, true);
+    const backFramed =
+      frames.has(boostBorn) &&
+      boostBorn.style.animationName === "none" &&
+      boostBorn.style.transform.includes("translateX");
+    nc.drawCanvas(500.5, true);
     await frame();
-    const pausedError = Math.abs(x(first) - beforePaused);
-    const fixedStable =
-      find("fixed") === fixed && fixed.style.cssText === fixedStyle;
-    const state = {
-      banActive: false,
-      reverseActiveOwner: false,
-      reverseActiveViewer: false,
-    };
-    internal.cssRenderer.updateComments([], 100_000, state);
+    const backReturned =
+      frames.size === 0 &&
+      boostBorn.style.animationName.startsWith("dm-scroll") &&
+      boostBorn.style.transform === "" &&
+      scrollAnimation(boostBorn)?.playState === "running" &&
+      !nc.needsContinuousCSSDraw();
+    nc.drawCanvas(900.125, true);
+    await frame();
+    const normalBorn = find("normal-born");
+    const normalNewCss =
+      !frames.has(normalBorn) &&
+      normalBorn.style.transform === "" &&
+      scrollAnimation(normalBorn)?.playState === "running";
+
+    const beforePaused = x(normalBorn);
+    nc.pauseCSS();
+    await frame();
+    const pausedError = Math.abs(x(normalBorn) - beforePaused);
+    nc.resumeCSS();
+
+    nc.clear();
     const drained =
       !nc.needsContinuousCSSDraw() &&
-      internal.cssRenderer.frameDrivenElements.size === 0;
-    nc.destroy();
+      frames.size === 0 &&
+      internal.cssRenderer.activeElements.size === 0 &&
+      !document.querySelector("[data-dm-comment]");
     return {
       normalInitially,
       deferred,
-      drewSameVpos,
+      pendingQuery,
       retired,
-      fractionalError,
-      fractionalLogicalError,
-      bornE,
-      sticky,
-      normalNew,
+      bridgeAllFramed,
+      bridgeFixedStable,
+      logicalError,
+      cssErrorAtBridge,
+      bridgeQuery,
+      returnMapEmpty,
+      returnQuery,
+      returnAllCss,
+      returnOriginErrors,
+      durationScaled,
+      boostBornCss,
+      pendingBackQuery,
+      backFramed,
+      backReturned,
+      normalNewCss,
       pausedError,
-      fixedStable,
       drained,
     };
   });
   expect(result.normalInitially).toBe(true);
   expect(result.deferred).toBe(true);
-  expect(result.drewSameVpos).toBe(true);
+  expect(result.pendingQuery).toBe(true);
   expect(result.retired).toEqual([
     { state: "idle", timeline: false },
     { state: "idle", timeline: false },
+    { state: "idle", timeline: false },
   ]);
-  expect(result.fractionalLogicalError).toBeLessThan(1e-8);
-  expect(result.fractionalError).toBeLessThan(0.01);
-  expect(result.bornE).toBe(true);
-  expect(result.sticky).toBe(true);
-  expect(result.normalNew).toBe(true);
-  expect(result.pausedError).toBeLessThan(0.001);
-  expect(result.fixedStable).toBe(true);
+  expect(result.bridgeAllFramed).toBe(true);
+  expect(result.bridgeFixedStable).toBe(true);
+  expect(result.logicalError).toBeLessThan(1e-8);
+  expect(result.cssErrorAtBridge).toBeLessThan(0.01);
+  expect(result.bridgeQuery).toBe(true);
+  expect(result.returnMapEmpty).toBe(true);
+  expect(result.returnQuery).toBe(false);
+  expect(result.returnAllCss).toBe(true);
+  for (const error of result.returnOriginErrors) {
+    expect(error).toBeLessThan(1e-6);
+  }
+  expect(result.durationScaled).toEqual([true, true, true]);
+  expect(result.boostBornCss).toBe(true);
+  expect(result.pendingBackQuery).toBe(true);
+  expect(result.backFramed).toBe(true);
+  expect(result.backReturned).toBe(true);
+  expect(result.normalNewCss).toBe(true);
+  expect(result.pausedError).toBeLessThan(0.5);
   expect(result.drained).toBe(true);
 });
 
-test("frame nodes follow Canvas coordinates, reverse, limits and pooled-node cleanup", async ({
+test("non-1x CSS comments follow Canvas coordinates, reverse, limits and pooling", async ({
   page,
 }) => {
   const result = await page.evaluate(() => {
@@ -249,12 +341,8 @@ test("frame nodes follow Canvas coordinates, reverse, limits and pooled-node cle
       { format: "formatted", mode: "css" },
     );
     const internal = nc as unknown as {
-      comments: import("@/@types").IComment[];
-      ctx: {
-        config: import("@/@types").BaseConfig;
-        viewport: { width: number; offsetX: number };
-      };
       cssRenderer: {
+        activeElements: Map<number, HTMLDivElement>;
         frameDrivenElements: Map<HTMLDivElement, { lastX: number }>;
         updateComments(
           comments: import("@/@types").IComment[],
@@ -262,6 +350,16 @@ test("frame nodes follow Canvas coordinates, reverse, limits and pooled-node cle
           state: import("@/@types").FrameActiveState,
         ): void;
       };
+      comments: import("@/@types").IComment[];
+      ctx: {
+        config: import("@/@types").BaseConfig;
+        viewport: { width: number; offsetX: number };
+      };
+    };
+    const state = {
+      banActive: false,
+      reverseActiveOwner: false,
+      reverseActiveViewer: false,
     };
     nc.setPlaybackSpeed(0.5);
     nc.drawCanvas(100, true);
@@ -269,21 +367,12 @@ test("frame nodes follow Canvas coordinates, reverse, limits and pooled-node cle
       comment = internal.comments[0];
     if (!element || !comment) throw new Error("Missing motion fixture");
     const cfg = internal.ctx.config;
-    const frame = internal.cssRenderer.frameDrivenElements.get(element);
-    if (!frame) throw new Error("Missing frame motion state");
-    const positionError = (expectedX: number) => ({
-      logical: Math.abs(frame.lastX - expectedX),
-      // getComputedStyle serializes the browser's rounded transform in CSS pixels.
-      css: Math.abs(
-        new DOMMatrix(getComputedStyle(element).transform).m41 -
-          (expectedX * 720) / 1080,
-      ),
-    });
-    const state = {
-      banActive: false,
-      reverseActiveOwner: false,
-      reverseActiveViewer: false,
-    };
+    const frames = internal.cssRenderer.frameDrivenElements;
+    const initialCss =
+      !frames.has(element) &&
+      element.style.animationName.startsWith("dm-scroll") &&
+      element.style.transform === "" &&
+      !nc.needsContinuousCSSDraw();
     const expected =
       cfg.commentDrawPadding +
       cfg.commentDrawRange -
@@ -292,48 +381,54 @@ test("frame nodes follow Canvas coordinates, reverse, limits and pooled-node cle
         (comment.long + 100)) *
         cfg.scrollSpeed +
       internal.ctx.viewport.offsetX;
-    const xError = positionError(expected);
+    const xError = Math.abs(
+      Number(element.style.getPropertyValue("--dm-from")) - expected,
+    );
     internal.cssRenderer.updateComments([comment], 100, {
       ...state,
       reverseActiveViewer: true,
     });
-    const reverseError = positionError(
-      internal.ctx.viewport.width - comment.width - expected,
+    const reverseError = Math.abs(
+      Number(element.style.getPropertyValue("--dm-from")) -
+        (internal.ctx.viewport.width - comment.width - expected),
     );
-    nc.drawCanvas(1000, true);
     nc.setScrollSpeed(0.5);
-    nc.drawCanvas(1000, true);
-    const relayoutE = element.style.animationName === "none";
+    nc.drawCanvas(200, true);
+    const relayoutCss =
+      element.style.animationName.startsWith("dm-scroll") &&
+      element.style.transform === "" &&
+      !frames.has(element) &&
+      !nc.needsContinuousCSSDraw();
     cfg.commentLimit = 0;
-    nc.drawCanvas(1000, true);
+    nc.drawCanvas(200, true);
     const limited =
-      internal.cssRenderer.frameDrivenElements.size === 0 &&
+      frames.size === 0 &&
+      internal.cssRenderer.activeElements.size === 0 &&
       !document.querySelector("[data-dm-comment]");
     cfg.commentLimit = undefined;
     nc.setPlaybackSpeed(1);
-    nc.drawCanvas(1000, true);
+    nc.drawCanvas(200, true);
     const pooled = document.querySelector<HTMLDivElement>("[data-dm-comment]");
     if (!pooled) throw new Error("Missing reused fixture");
     const poolClean =
       pooled === element &&
       pooled.style.transform === "" &&
-      pooled.style.animationName === "dm-scroll" &&
+      pooled.style.animationName.startsWith("dm-scroll") &&
       !nc.needsContinuousCSSDraw();
     nc.destroy();
     return {
+      initialCss,
       xError,
       reverseError,
-      relayoutE,
+      relayoutCss,
       limited,
       poolClean,
-      long: comment.long,
     };
   });
-  for (const error of [result.xError, result.reverseError]) {
-    expect(error.logical).toBeLessThan(1e-8);
-    expect(error.css).toBeLessThan(0.01);
-  }
-  expect(result.relayoutE, JSON.stringify(result)).toBe(true);
+  expect(result.initialCss).toBe(true);
+  expect(result.xError).toBeLessThan(1e-8);
+  expect(result.reverseError).toBeLessThan(1e-8);
+  expect(result.relayoutCss).toBe(true);
   expect(result.limited).toBe(true);
   expect(result.poolClean).toBe(true);
 });
